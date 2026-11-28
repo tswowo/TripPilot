@@ -96,7 +96,7 @@ async def test_upload_txt_only_parses_and_chunks_without_embedding(client, monke
         files={
             "file": ("weekend.txt", "第一天游览西湖。\n\n第二天参观博物馆。".encode(), "text/plain")
         },
-        data={"city": "杭州", "title": "周末攻略"},
+        data={"city": "杭州", "title": "周末攻略", "category": "其他"},
     )
 
     assert response.status_code == 201
@@ -105,6 +105,7 @@ async def test_upload_txt_only_parses_and_chunks_without_embedding(client, monke
     assert body["is_vectorized"] is False
     assert body["vector_progress"] == 0
     assert body["title"] == "周末攻略"
+    assert captured["document"].category == "其他"
     assert captured["user_id"] == 7
     assert captured["document"].content_sha256
     assert len(captured["chunks"]) == 1
@@ -115,7 +116,7 @@ async def test_upload_txt_only_parses_and_chunks_without_embedding(client, monke
 async def test_upload_markdown_replaces_frontmatter_doc_id(client, monkeypatch):
     captured: dict[str, Any] = {}
     source = """---
-{"doc_id":"reused-id","city":"杭州","category":"动线指南","title":"原标题","summary":"摘要","source_id":"source","source_url":"https://example.test/guide"}
+{"doc_id":"reused-id","city":"杭州","category":"其他","title":"原标题","summary":"摘要","source_id":"source","source_url":"https://example.test/guide"}
 ---
 # 新标题
 正文内容。
@@ -134,6 +135,7 @@ async def test_upload_markdown_replaces_frontmatter_doc_id(client, monkeypatch):
 
     assert response.status_code == 201
     assert captured["document"].doc_id != "reused-id"
+    assert captured["document"].category == "其他"
     assert captured["document"].title == "覆盖标题"
     assert captured["document"].metadata["doc_id"] == captured["document"].doc_id
     assert captured["document"].metadata["title"] == "覆盖标题"
@@ -174,6 +176,21 @@ async def test_upload_rejects_invalid_files(client, monkeypatch, filename, conte
     monkeypatch.setattr(guides.guide_repo, "create_uploaded_guide", forbidden_create)
     response = await client.post("/api/guides/upload", files={"file": (filename, content)})
     assert response.status_code == 400
+
+
+async def test_upload_rejects_unknown_category(client, monkeypatch):
+    async def forbidden_create(**kwargs):
+        raise AssertionError("非法分类不得落库")
+
+    monkeypatch.setattr(guides.guide_repo, "create_uploaded_guide", forbidden_create)
+    response = await client.post(
+        "/api/guides/upload",
+        files={"file": ("guide.txt", "正文内容。".encode(), "text/plain")},
+        data={"category": "未知分类"},
+    )
+
+    assert response.status_code == 400
+    assert "其他" in response.json()["detail"]
 
 
 async def test_upload_rejects_file_over_limit(client, monkeypatch):

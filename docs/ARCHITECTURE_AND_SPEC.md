@@ -55,7 +55,7 @@ flowchart TD
 针对城市深度避坑指南、景区抢票规则（如“提前 7 天 18:00 放票、周一闭馆”）、馆内精华动线与地道美食清单：
 
 - **存储设计（文档表 + Chunk 表）**：
-  - `trippilot_guides`：`doc_id`（主键）、`user_id`（上传归属，离线公共语料为 NULL）、`city`、`category`（景区规则 / 美食避坑 / 动线指南）、`title`、`summary`、`content`、`source_id`、`source_url`、`content_sha256`、`metadata jsonb`、原始文件名与向量化状态/进度，保存完整攻略与来源信息；
+  - `trippilot_guides`：`doc_id`（主键）、`user_id`（上传归属，离线公共语料为 NULL）、`city`、`category`（景区规则 / 美食避坑 / 动线指南 / 其他）、`title`、`summary`、`content`、`source_id`、`source_url`、`content_sha256`、`metadata jsonb`、原始文件名与向量化状态/进度，保存完整攻略与来源信息；
   - `trippilot_guide_chunks`：`doc_id`、`chunk_no`、`heading_path`、`content`、`start_offset`、`end_offset`、`content_sha256`、`chunking_version`、`embedding vector(1024)`、`embedding_model`、`embedding_dimensions`，保存标题感知切分后的检索单元；
   - Chunk 偏移量按字符计算，满足 `document.content[start_offset:end_offset] == chunk.content`，用于确定性溯源与按需精读；
   - PostgreSQL 扩展：`vector` 提供向量类型与后续 HNSW 索引能力，`pg_trgm` 提供中文景点名、店名、时间等字面关键词的相似度召回；

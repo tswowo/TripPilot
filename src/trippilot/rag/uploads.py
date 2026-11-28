@@ -7,7 +7,8 @@ import uuid
 from trippilot.rag.markdown import parse_guide_markdown
 from trippilot.rag.models import GuideDocument
 
-_ALLOWED_CATEGORIES = {"景区规则", "美食避坑", "动线指南"}
+_ALLOWED_CATEGORIES = {"景区规则", "美食避坑", "动线指南", "其他"}
+_CATEGORY_HINT = "分类必须为：景区规则、美食避坑、动线指南、其他"
 _FRONTMATTER_RE = re.compile(r"\A---\n.*?\n---(?:\n|\Z)", re.DOTALL)
 _H1_RE = re.compile(r"(?m)^#\s+(?P<title>[^\n]+?)\s*$")
 
@@ -30,7 +31,7 @@ def parse_uploaded_document(
     if file_type == "md" and _FRONTMATTER_RE.match(text):
         document = parse_guide_markdown(text)
         if document.category not in _ALLOWED_CATEGORIES:
-            raise ValueError("分类必须为：景区规则、美食避坑、动线指南")
+            raise ValueError(_CATEGORY_HINT)
         document = _replace_fields(document, doc_id=doc_id)
         if title is not None and title.strip():
             document = _replace_fields(document, title=title.strip())
@@ -38,7 +39,7 @@ def parse_uploaded_document(
             document = _replace_fields(document, city=city.strip())
         if category is not None and category.strip():
             if category.strip() not in _ALLOWED_CATEGORIES:
-                raise ValueError("分类必须为：景区规则、美食避坑、动线指南")
+                raise ValueError(_CATEGORY_HINT)
             document = _replace_fields(document, category=category.strip())
         return document
 
@@ -51,7 +52,7 @@ def parse_uploaded_document(
     resolved_title = (title or "").strip() or fallback_title or doc_id
     resolved_category = (category or "").strip() or "动线指南"
     if resolved_category not in _ALLOWED_CATEGORIES:
-        raise ValueError("分类必须为：景区规则、美食避坑、动线指南")
+        raise ValueError(_CATEGORY_HINT)
     lines = [
         line.strip()
         for line in content.splitlines()
