@@ -336,7 +336,10 @@ async def test_manual_trigger_runs_mocked_vectorization_and_blocks_repeat(client
         state.vector_started_at = datetime.now(UTC)
         return state.vector_total_chunks
 
-    batches = [[SimpleNamespace(id=1, content="first")], []]
+    batches = [
+        [SimpleNamespace(id=1, heading_path="杭州 > 交通", content="first")],
+        [],
+    ]
 
     async def get_pending(**kwargs):
         return batches.pop(0)
@@ -381,7 +384,7 @@ async def test_manual_trigger_runs_mocked_vectorization_and_blocks_repeat(client
     assert first.status_code == 202
     assert second.status_code == 409
     assert claims == [{"doc_id": "guide-1", "user_id": 7}]
-    assert embedded_batches == [["first"]]
+    assert embedded_batches == [["杭州 > 交通\nfirst"]]
     assert state.vector_status == "completed"
 
 

@@ -19,8 +19,8 @@ def _settings():
 
 async def test_vectorization_processes_batches_and_marks_completed(monkeypatch):
     pending = [
-        [SimpleNamespace(id=1, content="first")],
-        [SimpleNamespace(id=2, content="second")],
+        [SimpleNamespace(id=1, heading_path="北京 > 周游 > 公交", content="first")],
+        [SimpleNamespace(id=2, heading_path="北京 > 观光 > 博物馆", content="second")],
         [],
     ]
     batches: list[list[str]] = []
@@ -57,7 +57,10 @@ async def test_vectorization_processes_batches_and_marks_completed(monkeypatch):
 
     await vectorization.vectorize_document(doc_id="doc-1", user_id=7)
 
-    assert batches == [["first"], ["second"]]
+    assert batches == [
+        ["北京 > 周游 > 公交\nfirst"],
+        ["北京 > 观光 > 博物馆\nsecond"],
+    ]
     assert [item["chunk_ids"] for item in saved] == [[1], [2]]
     assert all(item["model"] == "test-model" for item in saved)
     assert completed == ["doc-1"]
@@ -70,7 +73,7 @@ async def test_vectorization_persists_safe_failure_message(monkeypatch):
         return 1
 
     async def get_pending(**kwargs):
-        return [SimpleNamespace(id=1, content="first")]
+        return [SimpleNamespace(id=1, heading_path="北京 > 交通", content="first")]
 
     class FailingClient:
         async def embed_texts(self, texts):
@@ -127,7 +130,7 @@ async def test_vectorization_marks_cancelled_task_as_failed(monkeypatch):
         return 1
 
     async def get_pending(**kwargs):
-        return [SimpleNamespace(id=1, content="first")]
+        return [SimpleNamespace(id=1, heading_path="北京 > 交通", content="first")]
 
     class CancelledClient:
         async def embed_texts(self, texts):

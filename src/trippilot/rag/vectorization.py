@@ -25,7 +25,9 @@ async def vectorize_document(*, doc_id: str, user_id: int) -> None:
             )
             if not chunks:
                 break
-            embeddings = await client.embed_texts([chunk.content for chunk in chunks])
+            embeddings = await client.embed_texts(
+                [f"{chunk.heading_path}\n{chunk.content}" for chunk in chunks]
+            )
             saved = await guide_repo.save_embedding_batch(
                 doc_id=doc_id,
                 chunk_ids=[chunk.id for chunk in chunks],
