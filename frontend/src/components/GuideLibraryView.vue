@@ -36,6 +36,7 @@ const loadError = ref('')
 
 const uploadVisible = ref(false)
 const uploading = ref(false)
+const uploadRef = ref(null)
 const selectedFile = ref(null)
 const uploadForm = reactive({ title: '', city: '', category: '' })
 
@@ -157,9 +158,15 @@ function openUpload() {
 
 function resetUpload() {
   selectedFile.value = null
+  uploadRef.value?.clearFiles()
   uploadForm.title = ''
   uploadForm.city = ''
   uploadForm.category = ''
+}
+
+function clearSelectedFile() {
+  selectedFile.value = null
+  uploadRef.value?.clearFiles()
 }
 
 function selectFile(uploadFile) {
@@ -168,18 +175,26 @@ function selectFile(uploadFile) {
   if (!file) return
   const extension = file.name.split('.').pop()?.toLowerCase()
   if (!['md', 'txt'].includes(extension)) {
+    uploadRef.value?.clearFiles()
     ElMessage.error('仅支持 .md 或 .txt 文件')
     return
   }
   if (file.size > MAX_FILE_BYTES) {
+    uploadRef.value?.clearFiles()
     ElMessage.error('文件不能超过 10MB')
     return
   }
   selectedFile.value = file
 }
 
-function rejectExtraFile() {
-  ElMessage.warning('一次只能上传一个文件')
+function replaceFile(files) {
+  uploadRef.value?.clearFiles()
+  const file = files[0]
+  if (!file) return
+  if (files.length > 1) {
+    ElMessage.warning('一次只能上传一个文件，已保留第一个文件')
+  }
+  uploadRef.value?.handleStart(file)
 }
 
 async function uploadGuide() {
@@ -488,6 +503,7 @@ function formatFileSize(bytes) {
       @closed="resetUpload"
     >
       <el-upload
+        ref="uploadRef"
         class="upload-area"
         drag
         accept=".md,.txt"
@@ -496,7 +512,7 @@ function formatFileSize(bytes) {
         :show-file-list="false"
         :disabled="uploading"
         @change="selectFile"
-        @exceed="rejectExtraFile"
+        @exceed="replaceFile"
       >
         <el-icon class="upload-icon" :size="34"><Upload /></el-icon>
         <div class="upload-title">将文件拖到此处，或<em>点击选择</em></div>
@@ -507,7 +523,7 @@ function formatFileSize(bytes) {
         <el-icon><Document /></el-icon>
         <span :title="selectedFile.name">{{ selectedFile.name }}</span>
         <span>{{ formatFileSize(selectedFile.size) }}</span>
-        <el-button text type="primary" :disabled="uploading" @click="selectedFile = null"
+        <el-button text type="primary" :disabled="uploading" @click="clearSelectedFile"
           >更换</el-button
         >
       </div>
