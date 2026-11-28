@@ -14,6 +14,9 @@ class EmbeddingError(RuntimeError):
     pass
 
 
+MAX_EMBEDDING_BATCH_SIZE = 20
+
+
 class DashScopeEmbeddingClient:
     def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._transport = transport
@@ -21,6 +24,8 @@ class DashScopeEmbeddingClient:
     async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         if not texts:
             return []
+        if len(texts) > MAX_EMBEDDING_BATCH_SIZE:
+            raise EmbeddingError(f"单次 Embedding 请求最多支持 {MAX_EMBEDDING_BATCH_SIZE} 条文本")
         settings = get_settings()
         if not settings.dashscope_api_key:
             raise EmbeddingError("未配置 DASHSCOPE_API_KEY")
@@ -54,7 +59,9 @@ class DashScopeEmbeddingClient:
                     if response.status_code in (401, 403):
                         raise EmbeddingError("Embedding 服务鉴权失败")
                     if response.status_code == 400:
-                        raise EmbeddingError("Embedding 请求参数无效")
+                        detail = _bad_request_detail(response)
+                        suffix = f"：{detail}" if detail else ""
+                        raise EmbeddingError(f"Embedding 请求参数无效{suffix}")
                     raise EmbeddingError(f"Embedding 请求失败（HTTP {response.status_code}）")
 
                 try:
@@ -68,6 +75,24 @@ class DashScopeEmbeddingClient:
                     raise EmbeddingError("Embedding 响应格式无效") from exc
 
         raise AssertionError("unreachable")
+
+
+def _bad_request_detail(response: httpx.Response) -> str:
+    try:
+        body: Any = response.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return ""
+    parts = [
+        value.strip()
+        for key in ("code", "message")
+        if isinstance(value := error.get(key), str) and value.strip()
+    ]
+    return "：".join(parts)[:300]
 
 
 def _parse_embeddings(body: Any, *, expected_count: int, dimensions: int) -> list[list[float]]:

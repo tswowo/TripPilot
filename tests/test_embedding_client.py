@@ -72,13 +72,30 @@ async def test_embedding_does_not_retry_bad_request(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
-        return httpx.Response(400, json={"error": "bad request"})
+        return httpx.Response(
+            400,
+            json={"error": {"code": "invalid_param", "message": "input array must have at most 20 items"}},
+        )
 
     monkeypatch.setattr(embeddings, "get_settings", _settings)
     client = embeddings.DashScopeEmbeddingClient(transport=httpx.MockTransport(handler))
-    with pytest.raises(embeddings.EmbeddingError, match="请求参数无效"):
+    with pytest.raises(embeddings.EmbeddingError, match="invalid_param.*at most 20"):
         await client.embed_texts(["hello"])
     assert attempts == 1
+
+
+async def test_embedding_rejects_oversized_batch_before_request(monkeypatch):
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"data": []})
+
+    monkeypatch.setattr(embeddings, "get_settings", _settings)
+    client = embeddings.DashScopeEmbeddingClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(embeddings.EmbeddingError, match="最多支持 20 条"):
+        await client.embed_texts(["hello"] * (embeddings.MAX_EMBEDDING_BATCH_SIZE + 1))
+    assert requests == []
 
 
 @pytest.mark.parametrize(

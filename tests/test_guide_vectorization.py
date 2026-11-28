@@ -151,6 +151,37 @@ async def test_vectorization_marks_cancelled_task_as_failed(monkeypatch):
     assert failures == [{"doc_id": "doc-1", "error_message": "向量化任务已取消"}]
 
 
+async def test_vectorization_caps_batch_size_for_dashscope(monkeypatch):
+    requested_limits: list[int] = []
+
+    async def claim(**kwargs):
+        return 0
+
+    async def get_pending(*, doc_id: str, limit: int):
+        requested_limits.append(limit)
+        return []
+
+    async def mark_completed(**kwargs):
+        return True
+
+    monkeypatch.setattr(vectorization.guide_repo, "claim_guide_vectorization", claim)
+    monkeypatch.setattr(vectorization.guide_repo, "get_pending_chunks", get_pending)
+    monkeypatch.setattr(vectorization.guide_repo, "mark_guide_completed", mark_completed)
+    monkeypatch.setattr(
+        vectorization,
+        "get_settings",
+        lambda: SimpleNamespace(
+            embedding_batch_size=32,
+            embedding_model="test-model",
+            embedding_dimensions=2,
+        ),
+    )
+
+    await vectorization.vectorize_document(doc_id="doc-1", user_id=7)
+
+    assert requested_limits == [20]
+
+
 async def test_vectorization_skips_document_not_claimed(monkeypatch):
     async def claim(**kwargs):
         return None

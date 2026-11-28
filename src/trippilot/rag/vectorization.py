@@ -5,7 +5,11 @@ import logging
 
 from trippilot.config import get_settings
 from trippilot.db import guide_repo
-from trippilot.rag.embeddings import DashScopeEmbeddingClient, EmbeddingError
+from trippilot.rag.embeddings import (
+    MAX_EMBEDDING_BATCH_SIZE,
+    DashScopeEmbeddingClient,
+    EmbeddingError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +25,7 @@ async def vectorize_document(*, doc_id: str, user_id: int) -> None:
         while True:
             chunks = await guide_repo.get_pending_chunks(
                 doc_id=doc_id,
-                limit=settings.embedding_batch_size,
+                limit=min(settings.embedding_batch_size, MAX_EMBEDDING_BATCH_SIZE),
             )
             if not chunks:
                 break
