@@ -50,6 +50,7 @@ CANONICAL_TOOL_ORDER: tuple[str, ...] = (
     "maps_weather",
     "discover_places",
     "plan_commute_route",
+    "search_travel_guides",
 )
 
 

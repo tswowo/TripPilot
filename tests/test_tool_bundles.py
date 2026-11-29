@@ -223,7 +223,7 @@ def test_bundle_runtime_tools_collapses_14_into_6_canonical_order():
     bundled_names = tuple(t.name for t in bundled)
 
     assert len(bundled) == 6
-    assert bundled_names == CANONICAL_TOOL_ORDER
+    assert bundled_names == CANONICAL_TOOL_ORDER[:6]
 
 
 @pytest.mark.asyncio
