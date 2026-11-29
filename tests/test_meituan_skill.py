@@ -147,6 +147,7 @@ async def test_registry_loads_meituan_tool_when_token_configured():
         deepseek_api_key="ds-test",
         meituan_ht_token="mt-test",
         amap_maps_api_key="",
+        dashscope_api_key="",
     )
     tools_with = await load_runtime_tools(cfg_with_token)
     assert [t.name for t in tools_with] == ["web_search", "web_fetch", "meituan_travel_search"]
@@ -155,6 +156,7 @@ async def test_registry_loads_meituan_tool_when_token_configured():
         deepseek_api_key="ds-test",
         meituan_ht_token="",
         amap_maps_api_key="",
+        dashscope_api_key="",
     )
     tools_without = await load_runtime_tools(cfg_without_token)
     assert [t.name for t in tools_without] == ["web_search", "web_fetch"]
