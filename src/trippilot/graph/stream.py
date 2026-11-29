@@ -250,12 +250,14 @@ async def stream_graph_events(
     thread_id: str,
     user_message: str,
     thinking: bool = False,
+    memory_block: str = "",
 ) -> AsyncIterator[tuple[str, Any]]:
     """驱动 LangGraph 双模式流式运行，向上游吐出 ('delta', dict) 与 ('step', dict) 事件。"""
     config = {
         "configurable": {
             "thread_id": thread_id,
             "thinking": thinking,
+            "__memory_block": memory_block,
         }
     }
     step_seq = 0

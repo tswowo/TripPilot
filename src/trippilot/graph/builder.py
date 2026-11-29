@@ -24,6 +24,7 @@ from trippilot.graph.llm import (
     build_summarizer_model,
 )
 from trippilot.graph.prompts import CHITCHAT_SYSTEM_PROMPT, SYSTEM_PROMPT
+from trippilot.memory.contracts import inject_memory_into_messages
 from trippilot.middlewares import (
     MAX_TOOL_OUTPUT_CHARS,
     acompact_messages_if_needed,
@@ -104,6 +105,9 @@ def build_graph(
             summarizer_llm=summarizer_model,
         )
         model_messages = list(compaction.model_messages)
+        memory_block = str(config.get("configurable", {}).get("__memory_block") or "").strip()
+        if intent_type != "chitchat" and memory_block:
+            model_messages = inject_memory_into_messages(model_messages, memory_block)
 
         # 3. 若由后置 Evaluator 触发了自愈重排：
         #    - 强制使用无工具绑定的 chat_only_model 输出修正说明段落，杜绝自愈中途再次发起 tool_calls；
