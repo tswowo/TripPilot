@@ -25,7 +25,9 @@ async def test_lifespan_starts_and_stops_vectorization_worker(monkeypatch):
     started = asyncio.Event()
     stopped = asyncio.Event()
     graph = object()
+    memory_extractor = object()
     disposed = []
+    shutdown_calls = []
 
     async def load_tools(settings):
         return []
@@ -41,6 +43,9 @@ async def test_lifespan_starts_and_stops_vectorization_worker(monkeypatch):
     async def dispose_engine():
         disposed.append(True)
 
+    async def shutdown_memory_tasks():
+        shutdown_calls.append(True)
+
     monkeypatch.setattr(
         app_main,
         "get_settings",
@@ -53,13 +58,17 @@ async def test_lifespan_starts_and_stops_vectorization_worker(monkeypatch):
         staticmethod(lambda uri: FakeSaver()),
     )
     monkeypatch.setattr(app_main, "build_graph", lambda saver, tools: graph)
+    monkeypatch.setattr(app_main, "build_summarizer_model", lambda settings: memory_extractor)
     monkeypatch.setattr(app_main, "run_worker", run_worker)
+    monkeypatch.setattr(app_main, "shutdown_memory_tasks", shutdown_memory_tasks)
     monkeypatch.setattr(app_main, "dispose_engine", dispose_engine)
 
     app = FastAPI()
     async with app_main.lifespan(app):
         await asyncio.wait_for(started.wait(), timeout=1)
         assert app.state.graph is graph
+        assert app.state.memory_extractor is memory_extractor
 
     assert stopped.is_set()
+    assert shutdown_calls == [True]
     assert disposed == [True]

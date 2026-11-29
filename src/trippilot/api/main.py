@@ -13,6 +13,8 @@ from trippilot.api.guides import router as guides_router
 from trippilot.config import get_settings
 from trippilot.db.session import dispose_engine
 from trippilot.graph.builder import build_graph
+from trippilot.graph.llm import build_summarizer_model
+from trippilot.memory.service import shutdown_memory_tasks
 from trippilot.tools import load_runtime_tools
 from trippilot.worker import run_worker
 
@@ -38,6 +40,7 @@ async def lifespan(app: FastAPI):
     try:
         async with AsyncPostgresSaver.from_conn_string(settings.postgres_uri) as saver:
             await saver.setup()
+            app.state.memory_extractor = build_summarizer_model(settings)
             app.state.graph = build_graph(saver, tools=tools)
             worker_task = asyncio.create_task(
                 run_worker(install_signal_handlers=False),
@@ -49,6 +52,7 @@ async def lifespan(app: FastAPI):
             finally:
                 worker_task.cancel()
                 await asyncio.gather(worker_task, return_exceptions=True)
+                await shutdown_memory_tasks()
     finally:
         await dispose_engine()
 

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from trippilot.db.conversation_repo import finalize_turn, init_turn
 from trippilot.graph.stream import TimelineAssembler, stream_graph_events
+from trippilot.memory.service import load_user_memory_block, schedule_memory_extraction
 from trippilot.utils.id_util import uuid7
 from trippilot.utils.login_util import get_current_user
 
@@ -79,6 +80,7 @@ async def chat(
                 "title": request.message[:200],
             },
         )
+        memory_block = await load_user_memory_block(user_id=user_id)
         timeline = TimelineAssembler()
         # todo 以后换成mq
         queue: asyncio.Queue[Any] = asyncio.Queue()
@@ -91,6 +93,7 @@ async def chat(
                         thread_id=conv_id_str,
                         user_message=request.message,
                         thinking=request.thinking,
+                        memory_block=memory_block,
                 ):
                     await queue.put((kind, event_data))
             except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
@@ -142,15 +145,26 @@ async def chat(
                     timeline.on_step(event_data)
                     yield format_sse("step", event_data)
 
+            final_content = "".join(timeline.content_chunks)
+            final_reasoning = "".join(timeline.reasoning_chunks)
+            final_steps = timeline.finalize(cancelled=False)
             await asyncio.shield(
                 finalize_turn(
                     conversation_id=conv_uuid,
                     turn_id=turn_uuid,
-                    content="".join(timeline.content_chunks),
-                    reasoning_content="".join(timeline.reasoning_chunks),
-                    steps=timeline.finalize(cancelled=False),
+                    content=final_content,
+                    reasoning_content=final_reasoning,
+                    steps=final_steps,
                     msg_status="completed",
                 )
+            )
+            schedule_memory_extraction(
+                user_id=user_id,
+                user_text=request.message,
+                assistant_text=final_content,
+                turn_id=turn_uuid,
+                conversation_id=conv_uuid,
+                extractor_llm=getattr(raw_request.app.state, "memory_extractor", None),
             )
             yield format_sse("done", {"conversation_id": conv_id_str, "turn_id": turn_id_str})
 
