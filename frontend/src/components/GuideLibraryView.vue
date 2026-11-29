@@ -19,9 +19,11 @@ import MarkdownView from './MarkdownView.vue'
 const emit = defineEmits(['close', 'logout'])
 const MAX_FILE_BYTES = 10 * 1024 * 1024
 const PAGE_SIZE = 20
+const MAX_BATCH_SIZE = 100
 
 const STATUS_META = {
   pending: { label: '待向量化', type: 'info' },
+  queued: { label: '排队中', type: 'warning' },
   processing: { label: '向量化中', type: 'primary' },
   completed: { label: '已向量化', type: 'success' },
   failed: { label: '向量化失败', type: 'danger' },
@@ -46,13 +48,30 @@ const detail = ref(null)
 
 const triggeringId = ref(null)
 const deletingId = ref(null)
+const batchLoading = ref(false)
+const selectedIds = ref([])
 const pollingIds = ref([])
+const polling = ref(false)
 let pollTimer = null
+
+const eligibleGuides = computed(() =>
+  guides.value.filter((guide) => ['pending', 'failed'].includes(guide.vector_status)),
+)
+const allEligibleSelected = computed(
+  () =>
+    eligibleGuides.value.length > 0 &&
+    eligibleGuides.value.every((guide) => selectedIds.value.includes(guide.doc_id)),
+)
+const someEligibleSelected = computed(() =>
+  eligibleGuides.value.some((guide) => selectedIds.value.includes(guide.doc_id)),
+)
 
 const stats = computed(() => ({
   total: guides.value.length,
   completed: guides.value.filter((guide) => guide.vector_status === 'completed').length,
-  processing: guides.value.filter((guide) => guide.vector_status === 'processing').length,
+  processing: guides.value.filter((guide) =>
+    ['queued', 'processing'].includes(guide.vector_status),
+  ).length,
 }))
 
 onMounted(loadGuides)
@@ -73,6 +92,12 @@ async function loadGuides(reset = false) {
     const incoming = data.items || []
     if (reset) {
       guides.value = incoming
+      const eligibleIds = new Set(
+        incoming
+          .filter((guide) => ['pending', 'failed'].includes(guide.vector_status))
+          .map((guide) => guide.doc_id),
+      )
+      selectedIds.value = selectedIds.value.filter((id) => eligibleIds.has(id))
     } else {
       const seen = new Set(guides.value.map((guide) => guide.doc_id))
       guides.value.push(...incoming.filter((guide) => !seen.has(guide.doc_id)))
@@ -94,7 +119,7 @@ async function loadGuides(reset = false) {
 
 function syncPolling() {
   const activeIds = guides.value
-    .filter((guide) => guide.vector_status === 'processing')
+    .filter((guide) => ['queued', 'processing'].includes(guide.vector_status))
     .map((guide) => guide.doc_id)
   pollingIds.value = [...new Set([...pollingIds.value, ...activeIds])]
   if (pollingIds.value.length > 0) {
@@ -116,36 +141,44 @@ function stopPolling() {
 }
 
 async function pollDocuments() {
+  if (polling.value) return
   const ids = [...pollingIds.value]
   if (ids.length === 0) {
     stopPolling()
     return
   }
 
-  await Promise.all(
-    ids.map(async (docId) => {
-      try {
-        const updated = await api(`/guides/${encodeURIComponent(docId)}`)
-        updateGuide(updated)
-        if (!['pending', 'processing'].includes(updated.vector_status)) {
-          pollingIds.value = pollingIds.value.filter((id) => id !== docId)
+  polling.value = true
+  try {
+    await Promise.all(
+      ids.map(async (docId) => {
+        try {
+          const updated = await api(`/guides/${encodeURIComponent(docId)}`)
+          updateGuide(updated)
+          if (!['queued', 'processing'].includes(updated.vector_status)) {
+            pollingIds.value = pollingIds.value.filter((id) => id !== docId)
+          }
+        } catch (error) {
+          if (error.status === 401) {
+            stopPolling()
+            emit('logout')
+          }
         }
-      } catch (error) {
-        if (error.status === 401) {
-          stopPolling()
-          emit('logout')
-        }
-      }
-    }),
-  )
-
-  if (pollingIds.value.length === 0) stopPolling()
+      }),
+    )
+  } finally {
+    polling.value = false
+    if (pollingIds.value.length === 0) stopPolling()
+  }
 }
 
 function updateGuide(updated) {
   const index = guides.value.findIndex((guide) => guide.doc_id === updated.doc_id)
   if (index >= 0) {
     guides.value[index] = updated
+  }
+  if (!['pending', 'failed'].includes(updated.vector_status)) {
+    selectedIds.value = selectedIds.value.filter((id) => id !== updated.doc_id)
   }
   if (detail.value?.doc_id === updated.doc_id) {
     detail.value = { ...detail.value, ...updated }
@@ -241,6 +274,59 @@ async function openDetail(guide) {
   }
 }
 
+function toggleSelection(guide, checked) {
+  if (!['pending', 'failed'].includes(guide.vector_status)) return
+  if (checked) {
+    if (!selectedIds.value.includes(guide.doc_id)) selectedIds.value.push(guide.doc_id)
+  } else {
+    selectedIds.value = selectedIds.value.filter((id) => id !== guide.doc_id)
+  }
+}
+
+function toggleSelectAll(checked) {
+  if (!checked) {
+    selectedIds.value = []
+    return
+  }
+  const selected = new Set(selectedIds.value)
+  for (const guide of eligibleGuides.value.slice(0, MAX_BATCH_SIZE)) {
+    selected.add(guide.doc_id)
+  }
+  selectedIds.value = [...selected].slice(0, MAX_BATCH_SIZE)
+}
+
+async function triggerBatchVectorization() {
+  if (batchLoading.value || selectedIds.value.length === 0) return
+  if (selectedIds.value.length > MAX_BATCH_SIZE) {
+    ElMessage.warning(`单次最多选择 ${MAX_BATCH_SIZE} 篇攻略`)
+    return
+  }
+
+  batchLoading.value = true
+  try {
+    const result = await api('/guides/vectorize/batch', { doc_ids: selectedIds.value }, 'POST')
+    const accepted = result.accepted_count || 0
+    const skipped = result.items.length - accepted
+    selectedIds.value = []
+    await loadGuides(true)
+    syncPolling()
+    if (accepted > 0) {
+      const suffix = skipped > 0 ? `，${skipped} 篇已跳过` : ''
+      ElMessage.success(`已提交 ${accepted} 个向量化任务${suffix}`)
+    } else {
+      ElMessage.warning('没有任务入队，请刷新后查看文档状态')
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      emit('logout')
+      return
+    }
+    ElMessage.error(error.message)
+  } finally {
+    batchLoading.value = false
+  }
+}
+
 async function triggerVectorization(guide) {
   if (triggeringId.value) return
   triggeringId.value = guide.doc_id
@@ -253,7 +339,7 @@ async function triggerVectorization(guide) {
     updateGuide(updated)
     if (!pollingIds.value.includes(guide.doc_id)) pollingIds.value.push(guide.doc_id)
     startPolling()
-    ElMessage.success('向量化任务已触发')
+    ElMessage.success('向量化任务已加入队列')
   } catch (error) {
     if (error.status === 401) {
       emit('logout')
@@ -384,7 +470,7 @@ function formatFileSize(bytes) {
         ></span>
         <div>
           <strong>{{ stats.processing }}</strong
-          ><span>处理中</span>
+          ><span>排队 / 处理中</span>
         </div>
       </div>
       <div class="overview-note">
@@ -404,6 +490,27 @@ function formatFileSize(bytes) {
       <el-button text type="primary" @click="loadGuides(true)">重新加载</el-button>
     </el-alert>
 
+    <div class="selection-toolbar">
+      <el-checkbox
+        :model-value="allEligibleSelected"
+        :indeterminate="someEligibleSelected && !allEligibleSelected"
+        :disabled="eligibleGuides.length === 0 || batchLoading"
+        @change="toggleSelectAll"
+      >
+        全选待处理文档
+      </el-checkbox>
+      <span class="selection-count">已选 {{ selectedIds.length }} 篇</span>
+      <el-button
+        type="primary"
+        :icon="Refresh"
+        :disabled="selectedIds.length === 0"
+        :loading="batchLoading"
+        @click="triggerBatchVectorization"
+      >
+        批量向量化
+      </el-button>
+    </div>
+
     <div v-loading="loading" class="guide-list">
       <el-empty
         v-if="!loading && !loadError && guides.length === 0"
@@ -417,7 +524,15 @@ function formatFileSize(bytes) {
         <div class="guide-main">
           <div class="guide-heading">
             <div class="guide-title-wrap">
-              <h3 :title="guide.title">{{ guide.title }}</h3>
+              <div class="guide-title-line">
+                <el-checkbox
+                  :model-value="selectedIds.includes(guide.doc_id)"
+                  :disabled="!['pending', 'failed'].includes(guide.vector_status) || batchLoading"
+                  :aria-label="`选择 ${guide.title}`"
+                  @change="toggleSelection(guide, $event)"
+                />
+                <h3 :title="guide.title">{{ guide.title }}</h3>
+              </div>
               <div class="guide-tags">
                 <el-tag v-if="guide.city" size="small" effect="plain">{{ guide.city }}</el-tag>
                 <el-tag v-if="guide.category" size="small" type="info" effect="plain">
@@ -480,7 +595,7 @@ function formatFileSize(bytes) {
             type="danger"
             text
             :icon="Close"
-            :disabled="guide.vector_status === 'processing'"
+            :disabled="['processing', 'queued'].includes(guide.vector_status)"
             :loading="deletingId === guide.doc_id"
             @click="confirmDelete(guide)"
           >
@@ -781,6 +896,23 @@ function formatFileSize(bytes) {
   margin-bottom: 16px;
 }
 
+.selection-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  border: 1px solid #e5eaf3;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.selection-count {
+  flex: 1;
+  color: #64748b;
+  font-size: 12.5px;
+}
+
 .guide-list {
   min-height: 260px;
 }
@@ -819,6 +951,17 @@ function formatFileSize(bytes) {
 }
 
 .guide-title-wrap {
+  min-width: 0;
+}
+
+.guide-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.guide-title-line h3 {
   min-width: 0;
 }
 
@@ -1056,6 +1199,16 @@ function formatFileSize(bytes) {
   .form-row {
     grid-template-columns: 1fr;
     gap: 0;
+  }
+
+  .selection-toolbar {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .selection-count {
+    order: 3;
+    flex-basis: 100%;
   }
 
   .guide-heading,
