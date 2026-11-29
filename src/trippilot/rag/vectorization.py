@@ -1,4 +1,4 @@
-"""手动触发、单进程执行的攻略向量化任务。"""
+"""由独立 Worker 执行的攻略向量化任务。"""
 
 import asyncio
 import logging
@@ -14,10 +14,10 @@ from trippilot.rag.embeddings import (
 logger = logging.getLogger(__name__)
 
 
-async def vectorize_document(*, doc_id: str, user_id: int) -> None:
+async def vectorize_document(*, doc_id: str, user_id: int) -> bool:
     total = await guide_repo.claim_guide_vectorization(doc_id=doc_id, user_id=user_id)
     if total is None:
-        return
+        return False
 
     try:
         settings = get_settings()
@@ -54,3 +54,4 @@ async def vectorize_document(*, doc_id: str, user_id: int) -> None:
         )
         logger.error("Guide vectorization failed doc_id=%s error=%s", doc_id, message)
         await guide_repo.mark_guide_failed(doc_id=doc_id, error_message=message)
+    return True

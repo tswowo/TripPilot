@@ -1,7 +1,7 @@
 """攻略文档与 Chunk 的数据访问层。"""
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import load_only
@@ -114,6 +114,67 @@ async def get_user_guide(*, doc_id: str, user_id: int) -> Guide | None:
         )
 
 
+async def mark_guide_queued(*, doc_id: str, user_id: int) -> bool:
+    async with session_scope() as db:
+        result = await db.execute(
+            update(Guide)
+            .where(
+                Guide.doc_id == doc_id,
+                Guide.user_id == user_id,
+                Guide.vector_status.in_(("pending", "failed", "queued")),
+            )
+            .values(
+                vector_status="queued",
+                vector_error=None,
+                vector_started_at=None,
+                vector_finished_at=None,
+                update_time=func.now(),
+            )
+        )
+        return result.rowcount > 0
+
+
+async def mark_guide_queue_failed(
+    *, doc_id: str, user_id: int, error_message: str
+) -> bool:
+    async with session_scope() as db:
+        result = await db.execute(
+            update(Guide)
+            .where(
+                Guide.doc_id == doc_id,
+                Guide.user_id == user_id,
+                Guide.vector_status == "queued",
+            )
+            .values(
+                vector_status="failed",
+                vector_error=error_message,
+                vector_finished_at=func.now(),
+                update_time=func.now(),
+            )
+        )
+        return result.rowcount > 0
+
+
+async def recover_stale_vectorization(*, doc_id: str, user_id: int, stale_seconds: int) -> bool:
+    async with session_scope() as db:
+        result = await db.execute(
+            update(Guide)
+            .where(
+                Guide.doc_id == doc_id,
+                Guide.user_id == user_id,
+                Guide.vector_status == "processing",
+                Guide.vector_started_at < func.now() - timedelta(seconds=stale_seconds),
+            )
+            .values(
+                vector_status="failed",
+                vector_error="向量化 Worker 中断，请重试",
+                vector_finished_at=func.now(),
+                update_time=func.now(),
+            )
+        )
+        return result.rowcount > 0
+
+
 async def claim_guide_vectorization(*, doc_id: str, user_id: int) -> int | None:
     async with session_scope() as db:
         claimed = await db.scalar(
@@ -121,7 +182,7 @@ async def claim_guide_vectorization(*, doc_id: str, user_id: int) -> int | None:
             .where(
                 Guide.doc_id == doc_id,
                 Guide.user_id == user_id,
-                Guide.vector_status.in_(("pending", "failed")),
+                Guide.vector_status.in_(("pending", "failed", "queued")),
             )
             .values(
                 vector_status="processing",
@@ -238,6 +299,7 @@ async def delete_user_guide(*, doc_id: str, user_id: int) -> bool:
                 Guide.doc_id == doc_id,
                 Guide.user_id == user_id,
                 Guide.vector_status != "processing",
+                Guide.vector_status != "queued",
             )
             .returning(Guide.doc_id)
         )

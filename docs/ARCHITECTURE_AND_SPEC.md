@@ -63,9 +63,10 @@ flowchart TD
 - **文档上传与手动向量化**：
   1. `POST /api/guides/upload` 接收 JWT 用户的 UTF-8 `.md` / `.txt`，校验扩展名与字节大小；Markdown 可带 JSON frontmatter，普通文本自动补齐标题、城市、分类、摘要与来源标识。上传时统一生成新的 `doc_id`，避免跨用户主键冲突；
   2. 上传只做规范化、确定性切分和数据库落库，初始状态为 `pending`，绝不自动调用 Embedding；
-  3. `POST /api/guides/{doc_id}/vectorize` 手动触发。后台任务通过单条条件 UPDATE 原子领取 `pending` / `failed` 文档，领取后状态为 `processing`；`completed` / `processing` 不可重复触发；
-  4. Embedding 按批量调用百炼，向量与已完成 Chunk 数在同一短事务写入；全部成功为 `completed`，异常为 `failed` 并保存脱敏错误。失败重试只查询 `embedding IS NULL` 的 Chunk，不重复消费已写入向量；
-  5. `GET /api/guides` 与 `GET /api/guides/{doc_id}` 返回是否已向量化、完成数/总数、百分比和错误信息；`DELETE` 禁止删除 `processing` 文档。当前使用单进程 FastAPI BackgroundTasks，任务本身不跨重启持久化，多实例阶段再引入 PostgreSQL 任务表或消息队列。
+  3. `POST /api/guides/{doc_id}/vectorize` 单项触发，`POST /api/guides/vectorize/batch` 支持前端多选批量提交。接口按用户归属校验文档，依据已成功 Chunk 数生成 `new` / `resume` 任务；`completed` / `queued` / `processing` 不重复入队；
+  4. Redis Streams 持久化任务，独立 Worker 通过消费者组消费。入队时先原子写入 `queued` 再 `XADD`，并按 `doc_id` 使用 `SET NX EX` 锁防重；Worker 心跳续期，成功或失败后 `XACK`，崩溃遗留的 PEL 消息通过 `XAUTOCLAIM` 回收；
+  5. Worker 再通过单条条件 UPDATE 原子领取 `pending` / `failed` / `queued` 文档，状态改为 `processing`。Embedding 按批量调用百炼，向量与已完成 Chunk 数在同一短事务写入；全部成功为 `completed`，异常为 `failed`。重试只查询 `embedding IS NULL` 的 Chunk，不重复请求已写入的向量；
+  6. `GET /api/guides` 与 `GET /api/guides/{doc_id}` 返回状态、完成数/总数、百分比和错误信息；前端轮询 `queued` / `processing`。`DELETE` 禁止删除这两类活跃任务文档。Redis 仅绑定云服务器回环地址，本地通过 SSH 隧道访问。
 - **混合召回与精排链路**：
   1. **元数据过滤（Pre-filter）**：按目的地 `city = '南京'` 过滤，天然隔离无关城市噪音；
   2. **第一路（关键词召回）**：`pg_trgm` 相似度或 `ILIKE` 召回 Chunk Top-20，保留对专有名词和放票时间的字面匹配能力；
@@ -83,7 +84,7 @@ flowchart TD
   2. `AsyncPostgresSaver`：持久化 LangGraph 线程状态快照，支撑多轮微调与 HITL 暂停恢复；
   3. `itineraries`：归档最终路书与确定性验收结果；
   4. `user_memories`：存储用户忌口、预算档位、出行作息等长期事实（带 `version` 乐观锁与访问热度 `access_count`）。
-- **当前不引入 Redis**：单进程阶段使用进程内令牌桶限流和 `asyncio` 后台任务完成记忆提炼；如未来多实例部署，再评估 PostgreSQL 任务表或独立队列，不在当前阶段提前增加中间件。
+- **Redis Streams 职责**：使用 Docker 部署 Redis 8.10，AOF 持久化攻略向量化任务；独立 Worker 支持消费者组、ACK、文档锁续期与 PEL 回收。LLM 请求限流和会话记忆提炼仍使用进程内机制，不放入该队列。
 
 ### 3.4 多智能体编排与确定性验收（`ItineraryValidator`）
 摒弃“让另一个大模型主观夸一句没问题”的脆弱做法，使用纯 Python 确定性逻辑核查草案：
@@ -101,6 +102,7 @@ TripPilot/
 ├── AGENTS.md                     # AI 协作与项目总纲
 ├── .env.example                  # 环境变量模板（真实值放 .env，严禁提交）
 ├── pyproject.toml                # uv 项目依赖配置
+├── deploy/                       # 云服务器 Redis Docker Compose 配置
 ├── migrations/                   # vector/pg_trgm 扩展与 PostgreSQL 表结构
 ├── references/
 │   └── skill-archives/           # 不进入运行路径的第三方 Skill 参考样本
@@ -113,6 +115,7 @@ TripPilot/
 │       ├── middlewares/          # 错误自愈、输出预算裁剪、死循环检测、悬空修复、按需暴露
 │       ├── context/              # 静态/动态上下文拼装与无损摘要压缩
 │       ├── rag/                  # pgvector + pg_trgm 混合召回、RRF、Rerank、目录精读
+│       ├── worker.py             # Redis Streams 攻略向量化独立 Worker
 │       ├── memory/               # asyncio 后台任务 + PostgreSQL 长期记忆抽取与召回
 │       ├── graph/                # LangGraph StateGraph 主图、3 个隔离 Subagent、ItineraryValidator 验收器
 │       └── api/                  # FastAPI SSE 流式接口、断连取消、单实例令牌桶限流

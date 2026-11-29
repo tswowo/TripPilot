@@ -10,7 +10,6 @@ from fastapi import FastAPI
 
 from trippilot.api import guides
 from trippilot.db.models import Guide
-from trippilot.rag import vectorization
 from trippilot.utils.login_util import get_current_user
 
 
@@ -54,6 +53,11 @@ def app() -> FastAPI:
         return {"uid": 7, "sub": "tester"}
 
     application.dependency_overrides[get_current_user] = current_user
+
+    async def redis_client():
+        yield object()
+
+    application.dependency_overrides[guides.get_redis] = redis_client
     return application
 
 
@@ -320,72 +324,107 @@ async def test_detail_is_scoped_to_current_user(client, monkeypatch):
     assert response.status_code == 404
 
 
-async def test_manual_trigger_runs_mocked_vectorization_and_blocks_repeat(client, monkeypatch):
+async def test_manual_trigger_enqueues_and_blocks_repeat(client, monkeypatch):
     state = _guide()
-    embedded_batches: list[list[str]] = []
-    claims: list[dict[str, Any]] = []
+    calls: list[dict[str, Any]] = []
+
+    async def enqueue(redis, *, doc_id: str, user_id: int):
+        calls.append({"redis": redis, "doc_id": doc_id, "user_id": user_id})
+        if state.vector_status == "queued":
+            return guides.EnqueueDecision(False, reason="文档已在队列中或正在向量化")
+        state.vector_status = "queued"
+        return guides.EnqueueDecision(True, mode="new")
 
     async def get_guide(**kwargs):
         return state
 
-    async def claim(**kwargs):
-        claims.append(kwargs)
-        if state.vector_status == "processing":
-            return None
-        state.vector_status = "processing"
-        state.vector_started_at = datetime.now(UTC)
-        return state.vector_total_chunks
-
-    batches = [
-        [SimpleNamespace(id=1, heading_path="杭州 > 交通", content="first")],
-        [],
-    ]
-
-    async def get_pending(**kwargs):
-        return batches.pop(0)
-
-    class FakeClient:
-        async def embed_texts(self, texts):
-            embedded_batches.append(texts)
-            return [[1.0, 0.0] for _ in texts]
-
-    async def save_batch(**kwargs):
-        state.vector_completed_chunks += len(kwargs["chunk_ids"])
-        return len(kwargs["chunk_ids"])
-
-    async def mark_completed(**kwargs):
-        state.vector_status = "completed"
-        state.vector_completed_chunks = state.vector_total_chunks
-        return True
-
+    monkeypatch.setattr(guides, "enqueue_vectorization", enqueue)
     monkeypatch.setattr(guides.guide_repo, "get_user_guide", get_guide)
-    monkeypatch.setattr(guides.guide_repo, "claim_guide_vectorization", claim)
-    monkeypatch.setattr(guides.guide_repo, "get_pending_chunks", get_pending)
-    monkeypatch.setattr(guides.guide_repo, "save_embedding_batch", save_batch)
-    monkeypatch.setattr(guides.guide_repo, "mark_guide_completed", mark_completed)
-    monkeypatch.setattr(
-        vectorization,
-        "DashScopeEmbeddingClient",
-        FakeClient,
-    )
-    monkeypatch.setattr(
-        vectorization,
-        "get_settings",
-        lambda: SimpleNamespace(
-            embedding_batch_size=1,
-            embedding_model="test-model",
-            embedding_dimensions=2,
-        ),
-    )
 
     first = await client.post("/api/guides/guide-1/vectorize")
     second = await client.post("/api/guides/guide-1/vectorize")
 
     assert first.status_code == 202
+    assert first.json()["vector_status"] == "queued"
     assert second.status_code == 409
-    assert claims == [{"doc_id": "guide-1", "user_id": 7}]
-    assert embedded_batches == [["杭州 > 交通\nfirst"]]
-    assert state.vector_status == "completed"
+    assert [call["doc_id"] for call in calls] == ["guide-1", "guide-1"]
+    assert all(call["user_id"] == 7 for call in calls)
+
+
+async def test_batch_vectorize_deduplicates_and_reports_each_result(client, monkeypatch):
+    decisions = {
+        "new-guide": guides.EnqueueDecision(True, mode="new"),
+        "partial-guide": guides.EnqueueDecision(True, mode="resume"),
+        "done-guide": guides.EnqueueDecision(False, reason="文档已完成向量化"),
+        "queued-guide": guides.EnqueueDecision(False, reason="文档已在队列中或正在向量化"),
+    }
+    calls: list[str] = []
+
+    async def enqueue(redis, *, doc_id: str, user_id: int):
+        assert user_id == 7
+        calls.append(doc_id)
+        return decisions[doc_id]
+
+    monkeypatch.setattr(guides, "enqueue_vectorization", enqueue)
+    response = await client.post(
+        "/api/guides/vectorize/batch",
+        json={"doc_ids": ["new-guide", " new-guide ", "partial-guide", "done-guide", "queued-guide"]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["accepted_count"] == 2
+    assert [(item["doc_id"], item["accepted"], item["mode"]) for item in body["items"]] == [
+        ("new-guide", True, "new"),
+        ("partial-guide", True, "resume"),
+        ("done-guide", False, None),
+        ("queued-guide", False, None),
+    ]
+    assert calls == ["new-guide", "partial-guide", "done-guide", "queued-guide"]
+
+
+async def test_batch_vectorize_keeps_user_scope_and_queue_errors(client, monkeypatch):
+    calls: list[dict[str, Any]] = []
+
+    async def enqueue(redis, *, doc_id: str, user_id: int):
+        calls.append({"doc_id": doc_id, "user_id": user_id})
+        if doc_id == "foreign":
+            raise LookupError("文档不存在")
+        if doc_id == "empty":
+            raise ValueError("文档没有可向量化的内容")
+        raise guides.VectorQueueUnavailable("Redis 队列暂不可用")
+
+    monkeypatch.setattr(guides, "enqueue_vectorization", enqueue)
+    response = await client.post(
+        "/api/guides/vectorize/batch",
+        json={"doc_ids": ["foreign", "empty", "offline"]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["accepted_count"] == 0
+    assert [item["reason"] for item in body["items"]] == [
+        "文档不存在",
+        "文档没有可向量化的内容",
+        "Redis 队列暂不可用",
+    ]
+    assert all(call["user_id"] == 7 for call in calls)
+
+
+async def test_manual_vectorize_returns_503_when_queue_unavailable(client, monkeypatch):
+    async def enqueue(redis, **kwargs):
+        raise guides.VectorQueueUnavailable("Redis 队列暂不可用")
+
+    monkeypatch.setattr(guides, "enqueue_vectorization", enqueue)
+    response = await client.post("/api/guides/guide-1/vectorize")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Redis 队列暂不可用"
+
+
+@pytest.mark.parametrize("doc_ids", [[], [" "], ["x" * 201], ["guide-1"] * 101])
+async def test_batch_vectorize_rejects_invalid_ids(client, doc_ids):
+    response = await client.post("/api/guides/vectorize/batch", json={"doc_ids": doc_ids})
+    assert response.status_code == 422
 
 
 async def test_guide_routes_require_authentication(app, client):
@@ -394,9 +433,10 @@ async def test_guide_routes_require_authentication(app, client):
     assert response.status_code == 401
 
 
-async def test_processing_document_cannot_be_deleted(client, monkeypatch):
+@pytest.mark.parametrize("vector_status", ["processing", "queued"])
+async def test_active_document_cannot_be_deleted(client, monkeypatch, vector_status):
     async def get_guide(**kwargs):
-        return _guide(vector_status="processing")
+        return _guide(vector_status=vector_status)
 
     monkeypatch.setattr(guides.guide_repo, "get_user_guide", get_guide)
     response = await client.delete("/api/guides/guide-1")

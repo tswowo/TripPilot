@@ -1,11 +1,11 @@
 """攻略上传、文档管理与手动向量化接口。"""
 
+from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     Depends,
     File,
     Form,
@@ -15,7 +15,8 @@ from fastapi import (
     UploadFile,
     status,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
+from redis.asyncio import Redis
 from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -24,7 +25,11 @@ from trippilot.db import guide_repo
 from trippilot.db.models import Guide
 from trippilot.rag.chunking import chunk_document
 from trippilot.rag.uploads import parse_uploaded_document
-from trippilot.rag.vectorization import vectorize_document
+from trippilot.rag.vector_queue import (
+    EnqueueDecision,
+    VectorQueueUnavailable,
+    enqueue_vectorization,
+)
 from trippilot.utils.login_util import get_current_user
 
 router = APIRouter(prefix="/api/guides", tags=["guides"])
@@ -74,6 +79,47 @@ class GuideList(BaseModel):
     items: list[GuideSummary]
     has_more: bool
     next_cursor: str | None
+
+
+class GuideVectorizeRequest(BaseModel):
+    doc_ids: list[str] = Field(min_length=1, max_length=100)
+
+    @field_validator("doc_ids")
+    @classmethod
+    def normalize_doc_ids(cls, values: list[str]) -> list[str]:
+        normalized = [value.strip() for value in values if value.strip()]
+        if not normalized or any(len(value) > 200 for value in normalized):
+            raise ValueError("doc_ids 包含无效文档 ID")
+        return list(dict.fromkeys(normalized))
+
+
+class GuideVectorizeResult(BaseModel):
+    doc_id: str
+    accepted: bool
+    mode: Literal["new", "resume"] | None = None
+    reason: str | None = None
+
+
+class GuideVectorizeBatch(BaseModel):
+    items: list[GuideVectorizeResult]
+    accepted_count: int
+
+
+async def get_redis() -> AsyncIterator[Redis]:
+    client = Redis.from_url(get_settings().redis_url, decode_responses=True)
+    try:
+        yield client
+    finally:
+        await client.aclose()
+
+
+def enqueue_result(doc_id: str, decision: EnqueueDecision) -> GuideVectorizeResult:
+    return GuideVectorizeResult(
+        doc_id=doc_id,
+        accepted=decision.accepted,
+        mode=decision.mode,
+        reason=decision.reason,
+    )
 
 
 def guide_summary(guide: Guide) -> GuideSummary:
@@ -193,20 +239,49 @@ async def get_guide(
 )
 async def trigger_vectorization(
     doc_id: str,
-    background_tasks: BackgroundTasks,
+    redis: Annotated[Redis, Depends(get_redis)],
     payload: Annotated[dict, Depends(get_current_user)],
 ) -> GuideSummary:
     user_id = int(payload["uid"])
+    try:
+        decision = await enqueue_vectorization(redis, doc_id=doc_id, user_id=user_id)
+    except LookupError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except VectorQueueUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+    if not decision.accepted:
+        raise HTTPException(status.HTTP_409_CONFLICT, decision.reason)
+
     guide = await guide_repo.get_user_guide(doc_id=doc_id, user_id=user_id)
     if guide is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "文档不存在")
-    if guide.vector_status in {"processing", "completed"}:
-        raise HTTPException(status.HTTP_409_CONFLICT, "文档正在向量化或已完成向量化")
-    if guide.vector_total_chunks == 0:
-        raise HTTPException(status.HTTP_409_CONFLICT, "文档没有可向量化的内容")
-
-    background_tasks.add_task(vectorize_document, doc_id=doc_id, user_id=user_id)
     return guide_summary(guide)
+
+
+@router.post("/vectorize/batch", response_model=GuideVectorizeBatch)
+async def trigger_vectorization_batch(
+    request: GuideVectorizeRequest,
+    redis: Annotated[Redis, Depends(get_redis)],
+    payload: Annotated[dict, Depends(get_current_user)],
+) -> GuideVectorizeBatch:
+    user_id = int(payload["uid"])
+    results: list[GuideVectorizeResult] = []
+    for doc_id in request.doc_ids:
+        try:
+            decision = await enqueue_vectorization(redis, doc_id=doc_id, user_id=user_id)
+        except LookupError:
+            decision = EnqueueDecision(False, reason="文档不存在")
+        except ValueError as exc:
+            decision = EnqueueDecision(False, reason=str(exc))
+        except VectorQueueUnavailable as exc:
+            decision = EnqueueDecision(False, reason=str(exc))
+        results.append(enqueue_result(doc_id, decision))
+    return GuideVectorizeBatch(
+        items=results,
+        accepted_count=sum(result.accepted for result in results),
+    )
 
 
 @router.delete("/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -218,7 +293,7 @@ async def delete_guide(
     guide = await guide_repo.get_user_guide(doc_id=doc_id, user_id=user_id)
     if guide is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "文档不存在")
-    if guide.vector_status == "processing":
+    if guide.vector_status in {"processing", "queued"}:
         raise HTTPException(status.HTTP_409_CONFLICT, "向量化进行中，暂不能删除文档")
     if not await guide_repo.delete_user_guide(doc_id=doc_id, user_id=user_id):
         raise HTTPException(status.HTTP_409_CONFLICT, "文档状态已变更，请刷新后重试")
