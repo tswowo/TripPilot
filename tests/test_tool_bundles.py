@@ -10,6 +10,7 @@ from langchain_core.tools import BaseTool, tool
 
 from trippilot.tools.bundles import (
     CANONICAL_TOOL_ORDER,
+    TOOL_DESCRIPTIONS,
     bundle_runtime_tools,
     is_coord_string,
 )
@@ -224,6 +225,25 @@ def test_bundle_runtime_tools_collapses_14_into_6_canonical_order():
 
     assert len(bundled) == 6
     assert bundled_names == CANONICAL_TOOL_ORDER[:6]
+
+
+def test_bundle_runtime_tools_applies_model_descriptions_to_all_seven_tools():
+    @tool("search_travel_guides")
+    async def search_travel_guides(query: str) -> str:
+        """原始描述不应暴露给模型。"""
+        return query
+
+    bundled = bundle_runtime_tools([*_build_mock_atomic_tools([]), search_travel_guides])
+
+    assert tuple(item.name for item in bundled) == CANONICAL_TOOL_ORDER
+    assert all(item.description == TOOL_DESCRIPTIONS[item.name] for item in bundled)
+    assert "原始描述" not in next(item for item in bundled if item.name == "search_travel_guides").description
+
+    descriptions = {item.name: item.description for item in bundled}
+    assert "count=0" in descriptions["search_travel_guides"]
+    assert "不得仿写工具返回" in descriptions["search_travel_guides"]
+    assert "查询实时房价" in descriptions["discover_places"]
+    assert "maps_*" not in descriptions["meituan_travel_search"]
 
 
 @pytest.mark.asyncio

@@ -1,4 +1,4 @@
-"""LangGraph 状态图拓扑组装器（纵向三段式：IntentRouter -> Core Planner -> Evaluator）。"""
+"""LangGraph 状态图拓扑组装器（寒暄拦截 -> Core Agent -> Evaluator）。"""
 
 from __future__ import annotations
 
@@ -17,16 +17,13 @@ from trippilot.graph.evaluator import (
     aevaluate_itinerary,
     build_self_healing_prompt,
 )
-from trippilot.graph.intent import (
-    aclassify_intent,
-    build_default_clarify_question,
-)
+from trippilot.graph.intent import is_obvious_chitchat
 from trippilot.graph.llm import (
     build_chat_only_model,
     build_model_pair,
     build_summarizer_model,
 )
-from trippilot.graph.prompts import SYSTEM_PROMPT
+from trippilot.graph.prompts import CHITCHAT_SYSTEM_PROMPT, SYSTEM_PROMPT
 from trippilot.middlewares import (
     MAX_TOOL_OUTPUT_CHARS,
     acompact_messages_if_needed,
@@ -43,12 +40,32 @@ from trippilot.tools.deepseek_web import build_deepseek_web_tools
 
 
 class TripPilotState(MessagesState):
-    """扩展自 MessagesState 的纵向三段式编排状态。"""
+    """扩展自 MessagesState 的编排状态。"""
 
     intent_info: dict[str, Any]
     eval_retry_count: int
     eval_feedback: str
     eval_issues: list[str]
+
+
+def _looks_like_itinerary(messages: Sequence[Any]) -> bool:
+    latest_ai = next(
+        (
+            message
+            for message in reversed(messages)
+            if isinstance(message, AIMessage) and not message.tool_calls
+        ),
+        None,
+    )
+    if latest_ai is None:
+        return False
+
+    text = str(latest_ai.content or "").strip()
+    if len(text) < 40:
+        return False
+
+    signals = ("行程", "路线", "预算", "第一天", "第二天", "Day 1", "Day 2", "住宿")
+    return sum(signal in text for signal in signals) >= 2
 
 
 def build_graph(
@@ -63,52 +80,29 @@ def build_graph(
     chat_only_model = build_chat_only_model(settings)
     summarizer_model = build_summarizer_model(settings)
 
-    async def intent_router(state: TripPilotState):
-        """前置两级意图与最小必填槽位门禁节点（自动继承合并跨轮次历史槽位）。"""
-        healed = patch_dangling_tool_calls(state["messages"])
-        classification = await aclassify_intent(
-            healed,
-            summarizer_model,
-            prior_info=state.get("intent_info"),
-        )
+    def intent_router(state: TripPilotState):
+        """高精度寒暄拦截；其余请求默认进入带全部工具的主模型。"""
+        is_chitchat = is_obvious_chitchat(state["messages"])
         return {
-            "intent_info": classification.model_dump(),
+            "intent_info": {"intent": "chitchat" if is_chitchat else "agent"},
             "eval_retry_count": 0,
             "eval_feedback": "",
             "eval_issues": [],
         }
 
-    def route_after_intent(state: TripPilotState) -> str:
-        info = state.get("intent_info") or {}
-        if info.get("intent") == "clarify":
-            return "clarify"
-        return "model"
-
-    async def clarify_node(state: TripPilotState):
-        """缺核心硬槽位（目的地/出发地/日期）时的 0 工具秒级追问节点。"""
-        info = state.get("intent_info") or {}
-        question = str(info.get("clarify_question") or "").strip()
-        if not question:
-            from trippilot.graph.intent import TravelSlots
-
-            slots = TravelSlots.model_validate(info.get("slots") or {})
-            missing = info.get("missing_hard_slots") or ["destination", "origin", "date_or_days"]
-            question = build_default_clarify_question(missing, slots)
-        return {"messages": [AIMessage(content=question)]}
-
     async def call_model(state: TripPilotState, config: RunnableConfig):
         """单主规划 ReAct 核心节点（固定挂载打包后的高层复合工具，100% 保护 Prefix KV Cache）。"""
         # 1. 悬空 tool_calls 自愈
         healed_history = patch_dangling_tool_calls(state["messages"])
+        intent_info = state.get("intent_info") or {}
+        intent_type = intent_info.get("intent", "agent")
+        system_prompt = CHITCHAT_SYSTEM_PROMPT if intent_type == "chitchat" else SYSTEM_PROMPT
         # 2. 锯齿形上下文压缩（仅在 HumanMessage 新轮次入口且超阈值时批量压缩，ReAct 多跳途中严格锁死前缀）
         compaction = await acompact_messages_if_needed(
             healed_history,
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=system_prompt,
             summarizer_llm=summarizer_model,
         )
-
-        intent_info = state.get("intent_info") or {}
-        intent_type = intent_info.get("intent", "full_planning")
         model_messages = list(compaction.model_messages)
 
         # 3. 若由后置 Evaluator 触发了自愈重排：
@@ -163,9 +157,8 @@ def build_graph(
             ):
                 return "tools"
 
-        intent_info = state.get("intent_info") or {}
         retry_count = int(state.get("eval_retry_count") or 0)
-        if intent_info.get("intent") == "full_planning" and retry_count < 1:
+        if retry_count < 1 and _looks_like_itinerary(messages):
             return "evaluator"
         return END
 
@@ -195,17 +188,11 @@ def build_graph(
 
     graph = StateGraph(TripPilotState)
     graph.add_node("intent_router", intent_router)
-    graph.add_node("clarify", clarify_node)
     graph.add_node("model", call_model)
     graph.add_node("evaluator", evaluator_node)
 
     graph.add_edge(START, "intent_router")
-    graph.add_conditional_edges(
-        "intent_router",
-        route_after_intent,
-        {"clarify": "clarify", "model": "model"},
-    )
-    graph.add_edge("clarify", END)
+    graph.add_edge("intent_router", "model")
 
     if active_tools:
         graph.add_node(

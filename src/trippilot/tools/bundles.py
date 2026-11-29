@@ -1,7 +1,7 @@
 """高层复合工具打包层（Macro-Tool Bundling Layer）。
 
 设计目标：
-1. 【抢救 Prefix KV Cache】：将 14 个细碎原子工具收敛为固定 6 个正交高层工具，并按确定性顺序排列，
+1. 【抢救 Prefix KV Cache】：将细碎原子工具收敛为最多 7 个固定高层工具，并按确定性顺序排列，
    确保单主规划核在轮内多跳与跨轮对话中的 Tools Schema 前缀 100% 恒定不变。
 2. 【防止轻量模型选工具失误】：用确定性的 Python 异步流水线封装高德 MCP 的多步强耦合操作：
    - `discover_places`：关键词/周边检索 + 自动并发调用 `maps_search_detail` 补齐 Top POI 的评分、营业/闭馆时间与权威坐标；
@@ -52,6 +52,53 @@ CANONICAL_TOOL_ORDER: tuple[str, ...] = (
     "plan_commute_route",
     "search_travel_guides",
 )
+
+TOOL_DESCRIPTIONS: dict[str, str] = {
+    "web_search": (
+        "【何时使用】需要互联网公开资料、最新公告、新闻、外部攻略，或内部攻略库未命中时使用。"
+        "【不要用于】查询用户私有会话、ToolMessage、Checkpointer 或本地数据库执行记录。"
+        "【返回内容】标题、URL、来源站点、发布时间、权威度和内容摘要；query 支持 site:、after:、before: 等搜索语法。"
+        "【证据要求】只能引用真实返回的网页结果，不得根据搜索意图编造链接或结论。"
+    ),
+    "web_fetch": (
+        "【何时使用】已有明确网页 URL，需要读取网页正文，或 web_search 的摘要不足以回答问题时使用。"
+        "【不要用于】没有 URL 的搜索、本地文件、私有会话或实时酒旅价格查询。"
+        "【返回内容】网页标题、URL 和 Markdown 正文。"
+        "【失败语义】抓取失败会抛出工具错误，不得假装已经读取正文。"
+    ),
+    "meituan_travel_search": (
+        "【何时使用】查询实时酒店房价与房型、机票或高铁车次时刻和票价、景点门票价格余票及预订信息。"
+        "【不要用于】查 POI 坐标、评分、营业时间或路线耗时；这些分别使用 discover_places、plan_commute_route。"
+        "查最新官方闭馆公告使用 web_search，查已上传攻略使用 search_travel_guides。"
+        "【返回内容】Markdown 文本，包含真实价格、房型、时刻和预订链接；底层调用可能较慢。"
+        "【证据要求】只使用返回中实际出现的价格和链接，缺失时明确说明未核实。"
+    ),
+    "maps_weather": (
+        "【何时使用】查询指定城市或地区的实时天气、未来预报、温度、降水和风力。"
+        "【不要用于】查询景点营业时间、机票酒店价格或旅行攻略。"
+        "【返回内容】天气预报数据。"
+        "【证据要求】只根据工具返回的日期和天气作答，不得凭季节推测实时天气。"
+    ),
+    "discover_places": (
+        "【何时使用】查找城市景点、餐厅、商圈、酒店或周边 POI，并获取位置、评分、营业时间和闭馆信息。"
+        "【不要用于】查询实时房价、机票、高铁票价、门票余票或路线耗时；分别使用 meituan_travel_search、plan_commute_route。"
+        "【返回内容】POI 列表及前排候选的评分、营业时间、地址和坐标。"
+        "【证据要求】可以确认地点和营业信息，但不能把 POI 结果说成实时价格或预订结果。"
+    ),
+    "plan_commute_route": (
+        "【何时使用】计算两个地点之间的公交地铁、驾车、步行或骑行路线与耗时，支持直接传入中文地名。"
+        "【不要用于】查询跨城机票高铁票价、酒店房型或景点攻略。"
+        "【返回内容】解析后的起终点坐标、出行方式和路线详情；无法解析地点时返回 error。"
+        "【证据要求】只引用返回的耗时和路线，不得编造换乘方案。"
+    ),
+    "search_travel_guides": (
+        "【何时使用】用户要求检索 TripPilot 已上传的本地旅行攻略，或查询景区预约放票、闭馆规则、美食避坑、游览动线时使用。"
+        "【不要用于】搜索互联网、地方志、新闻、私有会话或实时票务；外部公开资料使用 web_search，实时票务使用 meituan_travel_search。"
+        "【返回内容】JSON，包含 count、hits、source_id、攻略标题和内容切片。"
+        "【空结果语义】count=0 表示知识库未命中，不代表检索成功，更不代表已经获得外部资料。"
+        "【证据要求】只能引用 hits 中的真实内容并标注 source_id，不得仿写工具返回或攻略编号。"
+    ),
+}
 
 
 def is_coord_string(val: str | None) -> bool:
@@ -472,18 +519,26 @@ def sort_tools_canonically(tools: Sequence[BaseTool]) -> list[BaseTool]:
     )
 
 
+def _apply_model_descriptions(tools: Sequence[BaseTool]) -> list[BaseTool]:
+    for item in tools:
+        description = TOOL_DESCRIPTIONS.get(item.name)
+        if description:
+            item.description = description
+    return list(tools)
+
+
 def bundle_runtime_tools(raw_tools: Sequence[BaseTool]) -> list[BaseTool]:
-    """将原始工具集打包收敛为高层复合工具集（14 合 6）。
+    """将原始工具集打包收敛为高层复合工具集（配置齐全时最多 7 个）。
 
     - 若检测到高德底层检索/路线原子工具，自动合成 `discover_places` 与 `plan_commute_route`，
-      并隐藏被封装的 10 个底层高德原子工具（仅保留 `maps_weather`）；
+      并隐藏被封装的底层高德原子工具（仅保留 `maps_weather`）；
     - 若传入的工具集中已经是高层工具或测试桩工具，则直接保持并按固定顺序排序。
     """
     existing_names = {t.name for t in raw_tools}
     # 如果已经完成打包或不包含任何被封装的高德底层工具，仅执行规范排序
     if "discover_places" in existing_names or not (existing_names & WRAPPED_AMAP_ATOMIC_TOOLS):
-        return sort_tools_canonically(raw_tools)
+        return sort_tools_canonically(_apply_model_descriptions(raw_tools))
 
     macro_tools = build_amap_macro_tools(raw_tools)
     retained = [t for t in raw_tools if t.name not in WRAPPED_AMAP_ATOMIC_TOOLS]
-    return sort_tools_canonically([*retained, *macro_tools])
+    return sort_tools_canonically(_apply_model_descriptions([*retained, *macro_tools]))

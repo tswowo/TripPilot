@@ -2,7 +2,7 @@
 
 核心职责：
 1. Level 1（0ms 规则快筛）：秒级拦截纯问候寒暄（chitchat）、零槽位空泛规划请求（clarify）与显式单点快查（quick_lookup）；
-2. Level 2（轻量 LLM 结构化提取）：基于最近 3 轮纯文本对话提取意图与累积旅行槽位（出发地、目的地、日期/天数、人数、预算、偏好）；
+2. Level 2（轻量 LLM 结构化提取）：基于全部活跃消息提取意图与累积旅行槽位（出发地、目的地、日期/天数、人数、预算、偏好）；
 3. 最小必填槽位门禁（Minimal Viable Slots）：
    - 单点查询（quick_lookup）与行程微调（refinement）绝不追问；
    - 完整多日规划（full_planning）仅当缺失硬性槽位（目的地 destination、出发地 origin、出行日期/天数 date_or_days）时才降级为 clarify 追问；
@@ -113,7 +113,7 @@ _SLOT_LABELS: dict[str, str] = {
 
 _INTENT_CLASSIFIER_SYSTEM_PROMPT = (
     "你是 TripPilot 旅行规划引擎的前置意图与槽位提取器。"
-    "请根据最近几轮用户与助手的对话，判断用户最新一条消息的意图，并累积提取已确认的旅行槽位。\n"
+    "请根据提供的完整对话，判断原始对话中最后一条用户消息（不包括最后的 JSON 输出指令）的意图，并累积提取已确认的旅行槽位。\n"
     "请严格只输出一个合法的 JSON 对象（不要包含 Markdown 代码块标记），结构如下：\n"
     "{\n"
     '  "intent": "chitchat | clarify | quick_lookup | refinement | full_planning",\n'
@@ -194,6 +194,46 @@ class IntentClassification(BaseModel):
 
 def _normalize_text(text: str) -> str:
     return re.sub(r"[\s!！?？。，,~～、]+", "", (text or "").strip().lower())
+
+
+def is_obvious_chitchat(messages: Sequence[BaseMessage]) -> bool:
+    """仅拦截高置信度寒暄；存在待确认事项或任何不确定性时一律放行主模型。"""
+    latest_human_index = -1
+    for index, message in enumerate(messages):
+        if isinstance(message, HumanMessage):
+            latest_human_index = index
+
+    if latest_human_index < 0:
+        return False
+
+    latest_text = str(messages[latest_human_index].content or "").strip()
+    if _normalize_text(latest_text) not in _CHITCHAT_EXACT:
+        return False
+
+    for message in reversed(messages[:latest_human_index]):
+        if isinstance(message, AIMessage) and not message.tool_calls:
+            assistant_text = str(message.content or "").strip()
+            if not assistant_text:
+                continue
+            pending_tail = assistant_text[-300:]
+            pending_markers = (
+                "?",
+                "？",
+                "请告诉我",
+                "需要我",
+                "要我",
+                "哪个",
+                "哪一个",
+                "是否",
+                "要不要",
+                "选一个",
+                "回个数字",
+            )
+            if any(marker in pending_tail for marker in pending_markers):
+                return False
+            break
+
+    return True
 
 
 def build_default_clarify_question(
@@ -318,34 +358,6 @@ def fast_rule_classify(
     return None
 
 
-def _build_dialogue_digest(messages: Sequence[BaseMessage]) -> str:
-    """构建供意图与槽位识别器消费的全量活跃对话摘要：
-    直接消费当前 State 中的全部未归档消息（加上已归档的 trippilot_context_summary），
-    不做硬编码的“最近 N 轮”截断——历史长度生命周期统一由 ContextCompactionMiddleware 的锯齿形压缩与 RemoveMessage 接管。
-    仅剔除庞大的原始 ToolMessage，并对超长 AIMessage 路书正文提取首尾关键摘要。
-    """
-    summary_lines: list[str] = []
-    dialogue_lines: list[str] = []
-
-    for msg in messages:
-        if isinstance(msg, SystemMessage) and getattr(msg, "id", None) == "trippilot_context_summary":
-            text = str(msg.content or "").strip()
-            if text:
-                summary_lines.append(f"【历史归档摘要】:\n{text}")
-        elif isinstance(msg, HumanMessage):
-            text = str(msg.content or "").strip()
-            if text:
-                dialogue_lines.append(f"用户: {text}")
-        elif isinstance(msg, AIMessage) and not msg.tool_calls:
-            text = str(msg.content or "").strip()
-            if text:
-                if len(text) > 300:
-                    text = f"{text[:200]} ... {text[-80:]}"
-                dialogue_lines.append(f"助手: {text}")
-
-    return "\n".join([*summary_lines, *dialogue_lines])
-
-
 def _parse_classifier_json(
     raw_text: str,
     *,
@@ -423,16 +435,21 @@ async def aclassify_intent(
     if classifier_llm is None:
         return IntentClassification(intent="full_planning", slots=prior_slots)
 
-    digest = _build_dialogue_digest(messages)
-    if not digest:
+    if not messages:
         return IntentClassification(intent="chitchat", slots=prior_slots)
 
     prior_summary = prior_slots.format_summary()
-    prior_context = f"\n（历史已确认槽位：{prior_summary}）" if prior_summary else ""
+    prior_parts: list[str] = []
+    if prior_intent:
+        prior_parts.append(f"上一轮意图={prior_intent}")
+    if prior_summary:
+        prior_parts.append(f"历史已确认槽位={prior_summary}")
+    prior_context = f"\n（{'；'.join(prior_parts)}）" if prior_parts else ""
 
     prompt_messages = [
-        SystemMessage(content=_INTENT_CLASSIFIER_SYSTEM_PROMPT),
-        HumanMessage(content=f"请分析以下对话并输出 JSON{prior_context}：\n\n{digest}"),
+        SystemMessage(content=f"{_INTENT_CLASSIFIER_SYSTEM_PROMPT}{prior_context}"),
+        *messages,
+        HumanMessage(content="请根据以上完整对话，只输出规定的意图分类 JSON，不要回答用户。"),
     ]
     try:
         response = await classifier_llm.ainvoke(

@@ -5,9 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableLambda
 
+from trippilot.graph.builder import _looks_like_itinerary
 from trippilot.graph.evaluator import (
     aevaluate_itinerary,
     build_self_healing_prompt,
@@ -16,13 +23,40 @@ from trippilot.graph.evaluator import (
 from trippilot.graph.intent import (
     IntentClassification,
     TravelSlots,
-    _build_dialogue_digest,
     aclassify_intent,
     enforce_minimal_slot_gate,
     fast_rule_classify,
     inject_ephemeral_intent_hint,
+    is_obvious_chitchat,
 )
 from trippilot.graph.stream import stream_graph_events
+
+
+def test_is_obvious_chitchat_only_intercepts_high_confidence_greetings():
+    assert is_obvious_chitchat([HumanMessage(content="你好！")]) is True
+    assert is_obvious_chitchat([HumanMessage(content="你能做什么")]) is True
+    assert is_obvious_chitchat([HumanMessage(content="搜下北京攻略")]) is False
+    assert is_obvious_chitchat([HumanMessage(content="可以")]) is False
+    assert is_obvious_chitchat(
+        [
+            AIMessage(content="需要我现在帮你查绍兴县志吗？"),
+            HumanMessage(content="好的谢谢"),
+        ]
+    ) is False
+
+
+def test_looks_like_itinerary_requires_multiple_planning_signals():
+    assert _looks_like_itinerary(
+        [
+            AIMessage(
+                content=(
+                    "## 南京三日行程\n第一天游览夫子庙，第二天参观南京博物院。"
+                    "住宿安排在前门附近，预算合计约4500元。"
+                )
+            )
+        ]
+    ) is True
+    assert _looks_like_itinerary([AIMessage(content="你好，很高兴为你服务。")]) is False
 
 
 def test_fast_rule_classify_chitchat_and_vague_clarify():
@@ -171,25 +205,42 @@ async def test_aclassify_intent_merges_prior_slots_after_clarify():
     assert res.slots.budget == "2万"
 
 
-def test_build_dialogue_digest_retains_early_user_turns_and_compacted_summary():
-    """验证不写死最近 N 轮截断：当前活跃窗口内的全部 HumanMessage / AIMessage 摘要与压缩归档均被保留。"""
-    msgs = [
+@pytest.mark.asyncio
+async def test_aclassify_intent_passes_complete_messages_to_llm():
+    captured: list[Any] = []
+    long_assistant_text = "助手长回复..." * 100
+    messages = [
         SystemMessage(id="trippilot_context_summary", content="核心槽位：同行2人，不吃辣"),
-        HumanMessage(content="第1轮：我从哈尔滨出发，预算19999元"),
-        AIMessage(content="第1轮助手长回复..." * 30),
-        HumanMessage(content="第2轮：南京天气怎么样"),
-        AIMessage(content="第2轮助手长回复..."),
-        HumanMessage(content="第3轮：夫子庙有什么好吃的"),
-        AIMessage(content="第3轮助手长回复..."),
-        HumanMessage(content="第4轮：总统府周一开门吗"),
-        AIMessage(content="第4轮助手长回复..."),
-        HumanMessage(content="第5轮：好，按前面说的帮我排个下周末去南京3天的完整行程"),
+        HumanMessage(content="我从哈尔滨出发，预算19999元"),
+        AIMessage(content=long_assistant_text),
+        ToolMessage(content="原始工具返回" * 200, tool_call_id="call-1"),
+        HumanMessage(content="你去搜下浙江绍兴县志"),
+        AIMessage(content="要我接着查古籍正文，还是查新修县志版本？"),
+        HumanMessage(content="可以"),
     ]
-    digest = _build_dialogue_digest(msgs)
-    assert "同行2人，不吃辣" in digest
-    assert "第1轮：我从哈尔滨出发，预算19999元" in digest
-    assert "第1轮助手长回复" in digest
-    assert "第5轮：好，按前面说的帮我排个下周末去南京3天的完整行程" in digest
+
+    class CapturingRunnable(RunnableLambda):
+        async def ainvoke(self, input, config=None, **kwargs):
+            captured.extend(input)
+            return AIMessage(content='{"intent":"quick_lookup","slots":{}}')
+
+    await aclassify_intent(
+        messages,
+        classifier_llm=CapturingRunnable(lambda _msgs: AIMessage(content="")),
+        prior_info={
+            "intent": "quick_lookup",
+            "slots": {"destination": "浙江绍兴"},
+        },
+    )
+
+    assert isinstance(captured[0], SystemMessage)
+    assert "完整对话" in str(captured[0].content)
+    assert "上一轮意图=quick_lookup" in str(captured[0].content)
+    assert captured[1:-1] == messages
+    assert isinstance(captured[-1], HumanMessage)
+    assert "只输出规定的意图分类 JSON" in str(captured[-1].content)
+    assert any(isinstance(message, ToolMessage) for message in captured)
+    assert long_assistant_text in [str(message.content) for message in captured]
 
 
 @pytest.mark.asyncio
