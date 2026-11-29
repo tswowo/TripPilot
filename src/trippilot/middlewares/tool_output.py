@@ -18,9 +18,9 @@ MAX_TOOL_OUTPUT_CHARS = 12000
 
 
 def normalize_tool_content(
-    content: Any,
-    *,
-    max_chars: int = MAX_TOOL_OUTPUT_CHARS,
+        content: Any,
+        *,
+        max_chars: int = MAX_TOOL_OUTPUT_CHARS,
 ) -> str:
     """将工具返回的 str / list 内容块统一规整为 UTF-8 字符串并限制最大字符预算。"""
     if isinstance(content, str):
@@ -37,13 +37,13 @@ def normalize_tool_content(
         text = str(content)
 
     if len(text) > max_chars:
-        return f"{text[:max_chars]}\n\n...[工具输出超过 {max_chars} 字符，已截断]"
+        return f"{text[:max_chars / 4]}\n\n...[工具输出超过 {max_chars} 字符，已截断]"
     return text
 
 
 async def unwrap_mcp_tool_call(
-    request: Any,
-    execute: Callable[[Any], Awaitable[Any]],
+        request: Any,
+        execute: Callable[[Any], Awaitable[Any]],
 ) -> Any:
     """ToolNode 洋葱拦截器：统一将 MCP 内容块展平为干净字符串并执行长度预算兜底。"""
     result = await execute(request)
