@@ -185,7 +185,7 @@ async def aevaluate_itinerary(
             break
         if isinstance(m, ToolMessage):
             t_name = m.name or "tool"
-            t_text = str(m.content or "").strip()[:300]
+            t_text = str(m.content or "").strip()[:800]
             tool_snippets.append(f"[{t_name}]: {t_text}")
             if len(tool_snippets) >= 6:
                 break

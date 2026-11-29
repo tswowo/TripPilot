@@ -45,13 +45,16 @@ class SearchTravelGuidesInput(BaseModel):
     )
 
 
+MAX_SINGLE_CHUNK_CHARS = 900
+
+
 def format_retrieved_chunks(
     chunks: list[RetrievedChunk],
     *,
     query: str,
     city: str = "",
 ) -> str:
-    """将重排后的攻略切片列表格式化为带 [source_id] 溯源标签的精简 JSON 字符串。"""
+    """将重排后的攻略切片列表格式化为带 [source_id] 溯源标签的精简 JSON 字符串（单块长度受控，防止 JSON 被外层中间件截断破损）。"""
     if not chunks:
         hint_city = f"（城市：{city}）" if city else ""
         return json.dumps(
@@ -67,6 +70,11 @@ def format_retrieved_chunks(
 
     hits: list[dict[str, Any]] = []
     for idx, c in enumerate(chunks, start=1):
+        content_text = (
+            f"{c.content[:MAX_SINGLE_CHUNK_CHARS]}…"
+            if len(c.content) > MAX_SINGLE_CHUNK_CHARS
+            else c.content
+        )
         item: dict[str, Any] = {
             "rank": idx,
             "source_id": c.source_id or c.doc_id,
@@ -74,7 +82,7 @@ def format_retrieved_chunks(
             "city": c.city,
             "category": c.category,
             "heading_path": c.heading_path,
-            "content": c.content,
+            "content": content_text,
             "rrf_score": round(c.rrf_score, 5),
         }
         if c.rerank_score is not None:
