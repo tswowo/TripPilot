@@ -63,6 +63,10 @@ async def process_message(
     if reclaimed:
         if not await reclaim_task_lock(redis, task):
             return
+        guide = await guide_repo.get_user_guide(doc_id=task.doc_id, user_id=task.user_id)
+        if guide is None or guide.vector_status == "completed":
+            await acknowledge_task(redis, message_id=message_id, task=task)
+            return
     elif not await owns_task_lock(redis, task):
         guide = await guide_repo.get_user_guide(doc_id=task.doc_id, user_id=task.user_id)
         if guide is None or guide.vector_status not in {
