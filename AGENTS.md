@@ -20,7 +20,7 @@
   - **美团开放平台官方酒旅 Skill**（仓库目录：`src/skills/meituan-travel`；通过环境变量 `MEITUAN_HT_TOKEN` 与 `@meituan-travel/ht-ai` `-o json` 调用）。
 - **后端中间件**：
   - **PostgreSQL + pgvector**：攻略文档与向量检索、LangGraph 会话断点快照、路书归档、用户长期出行偏好记忆；启用 `vector` 与 `pg_trgm` 扩展，使用关键词/向量混合召回、RRF 融合和百炼 `gte-rerank` 精排；
-  - **Redis Streams**：攻略向量化任务通过 Redis Streams 持久化排队，由独立 Worker 消费；按 `doc_id` 防重，支持 chunk 级断点续跑。Redis 只监听云服务器回环地址，本地通过 SSH 隧道访问。
+  - **Redis Streams**：攻略向量化任务通过 Redis Streams 持久化排队，由 FastAPI 生命周期自动启动的 Worker 消费；也支持 `python -m trippilot.worker` 独立运行，但不要与内嵌 Worker 同时启动。按 `doc_id` 防重，支持 chunk 级断点续跑。Redis 只监听云服务器回环地址，本地通过 SSH 隧道访问。
 
 ## AI 协作与督学规则
 

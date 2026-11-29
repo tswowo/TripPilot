@@ -1,4 +1,4 @@
-"""独立攻略向量化 Worker：python -m trippilot.worker。"""
+"""攻略向量化 Worker：可由 FastAPI 生命周期或 python -m trippilot.worker 启动。"""
 
 import asyncio
 import logging
@@ -130,16 +130,17 @@ async def _reclaim_messages(redis: Redis, consumer: str) -> list[tuple[str, dict
     return [(message_id, fields) for message_id, fields in result[1]]
 
 
-async def run_worker() -> None:
+async def run_worker(*, install_signal_handlers: bool = True) -> None:
     settings = get_settings()
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     consumer = f"trippilot-worker-{uuid4().hex}"
     running: set[asyncio.Task] = set()
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        with suppress(NotImplementedError):
-            loop.add_signal_handler(sig, stop.set)
+    if install_signal_handlers:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with suppress(NotImplementedError):
+                loop.add_signal_handler(sig, stop.set)
 
     try:
         await ensure_consumer_group(redis)
@@ -199,6 +200,12 @@ async def run_worker() -> None:
         if running:
             await asyncio.gather(*running, return_exceptions=True)
         await redis.aclose()
+
+
+async def _run_cli() -> None:
+    try:
+        await run_worker()
+    finally:
         await dispose_engine()
 
 
@@ -208,7 +215,7 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     loop_factory = asyncio.SelectorEventLoop if os.name == "nt" else None
-    asyncio.run(run_worker(), loop_factory=loop_factory)
+    asyncio.run(_run_cli(), loop_factory=loop_factory)
 
 
 if __name__ == "__main__":

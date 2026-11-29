@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -12,6 +14,17 @@ from trippilot.config import get_settings
 from trippilot.db.session import dispose_engine
 from trippilot.graph.builder import build_graph
 from trippilot.tools import load_runtime_tools
+from trippilot.worker import run_worker
+
+logger = logging.getLogger(__name__)
+
+
+def _log_worker_failure(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("向量化 Worker 已退出", exc_info=(type(exc), exc, exc.__traceback__))
 
 
 @asynccontextmanager
@@ -26,7 +39,16 @@ async def lifespan(app: FastAPI):
         async with AsyncPostgresSaver.from_conn_string(settings.postgres_uri) as saver:
             await saver.setup()
             app.state.graph = build_graph(saver, tools=tools)
-            yield
+            worker_task = asyncio.create_task(
+                run_worker(install_signal_handlers=False),
+                name="guide-vectorization-worker",
+            )
+            worker_task.add_done_callback(_log_worker_failure)
+            try:
+                yield
+            finally:
+                worker_task.cancel()
+                await asyncio.gather(worker_task, return_exceptions=True)
     finally:
         await dispose_engine()
 
