@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     embedding_batch_size: int = Field(default=20, ge=1, le=128)
     embedding_max_retries: int = Field(default=3, ge=0, le=10)
     guide_upload_max_bytes: int = Field(default=10 * 1024 * 1024, gt=0)
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    vector_queue_stream: str = "trippilot:guide-vectorization"
+    vector_queue_group: str = "trippilot-guide-workers"
+    vector_worker_concurrency: int = Field(default=2, ge=1, le=16)
+    vector_task_lock_ttl_seconds: int = Field(default=300, ge=30)
+    vector_task_reclaim_idle_ms: int = Field(default=180_000, ge=1_000)
+    vector_task_stale_seconds: int = Field(default=900, ge=60)
     rerank_model: str = "gte-rerank"
 
     amap_maps_api_key: str = ""

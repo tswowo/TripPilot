@@ -21,10 +21,12 @@ dependencies = [
     "bcrypt>=5.0.0",
     "sqlalchemy[asyncio]>=2.0",
     "python-multipart>=0.0.34",
+    "redis>=6.4,<8",
 ]
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.26,<3",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
     "ruff>=0.7",
